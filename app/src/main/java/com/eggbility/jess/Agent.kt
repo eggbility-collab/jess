@@ -4,30 +4,30 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
-import org.json.JSONObject
+import kotlin.coroutines.coroutineContext
 
 /**
- * The brain loop: sends the command to OpenRouter, gets one action at a time,
+ * The "brain loop": sends the command to OpenRouter, gets one action at a time,
  * performs it with the accessibility service, and feeds the screen back.
  */
 object Agent {
 
+    private const val MAX_STEPS = 8
+
     private data class StepResult(val ok: Boolean, val message: String)
 
-    private val deleteRegex = Regex("(?i)^\\s*(delete|remove|uninstall)\\s+(?:the\\s+)?(?:app\\s+)?(.+?)\\s*$")
+    private val ALLOWED_ACTIONS = setOf(
+        "none", "open_app", "type_text", "click_text", "long_press", "find_setting",
+        "scroll_down", "scroll_up", "back", "home", "recents", "wait"
+    )
 
     /** Returns the app name if the command is a delete-app request, else null. */
-    fun parseDelete(command: String): String? {
-        val trimmed = command.trim()
-        val m = deleteRegex.find(trimmed) ?: return null
-        val low = trimmed.lowercase()
-        if (!low.contains("app") && !low.contains("uninstall")) return null
-        val name = m.groupValues[2].trim().trim('"', '\'', '.', '!', '?')
-        return name.takeIf { it.isNotEmpty() }
-    }
+    fun parseDelete(command: String): String? = CommandParser.parseDelete(command)
 
     private fun systemPrompt(name: String, watch: Boolean): String {
         val modeText = if (watch) {
@@ -45,47 +45,14 @@ Format: {"say": "...", "action": "...", "arg": "..."}
 Rules:
 1. One action per reply. After each action you get an Observation with the current screen text. Then choose the next action, or use action "none" when done.
 2. Labels come from the screen text. Use the exact visible words.
-3. To write in a field, first use click_text with the field's hint or label to focus it, then type_text. If the field is already focused (marked [focused]) you can type_text directly.
+3. To write in a field, first use click_text with the field's hint or label to focus it, then type_text. type_text adds the text to the end of what is already in the field. If the field is empty it just sets the text.
 4. To send a message: open the chat with the contact, click_text the message box, type_text the message, then click_text the send button label (for example "Send"). If you cannot find a send button, tell the user to tap send.
 5. To change or find a setting inside an app, use find_setting with the setting name.
 6. Never delete an app yourself. If the user asks to delete an app, use action "none" and say that they must type "delete app <name>" so the double confirmation can run.
-7. If a step fails, read the observation and try a different label or approach. If it still fails, say clearly what failed.
+7. Never repeat the exact same action and arg twice in a row. If a step fails, read the observation and try a different label or approach. If it still fails, say clearly what failed.
 8. Answer normally with action "none" when no phone action is needed.
 $modeText
 """.trim()
-    }
-
-    private fun extractJson(raw: String): JSONObject? {
-        var s = raw.trim()
-        if (s.startsWith("```")) {
-            s = s.removePrefix("```json").removePrefix("```").trim()
-            val end = s.lastIndexOf("```")
-            if (end >= 0) s = s.substring(0, end).trim()
-        }
-        val start = s.indexOf('{')
-        val end = s.lastIndexOf('}')
-        if (start < 0 || end <= start) return null
-        return try {
-            JSONObject(s.substring(start, end + 1))
-        } catch (e: Exception) {
-            null
-        }
-    }
-
-    private fun friendlyError(e: Exception): String {
-        val m = e.message ?: "unknown error"
-        val low = m.lowercase()
-        return when {
-            low.contains("401") || low.contains("user not found") || low.contains("no auth") ->
-                "OpenRouter refused the key. Open Settings and check the key."
-            low.contains("402") || low.contains("insufficient") ->
-                "This model is not free for this key. Pick another free model in Settings."
-            low.contains("429") ->
-                "The model is busy or rate limited. Wait a little, or pick another free model in Settings."
-            low.contains("404") || low.contains("not a valid model") || low.contains("no endpoints") ->
-                "The model is not available. Tap 'Load free models' in Settings and pick another one."
-            else -> "I could not reach OpenRouter: $m"
-        }
     }
 
     private fun stepLabel(action: String, arg: String): String = when (action) {
@@ -101,6 +68,36 @@ $modeText
         "recents" -> "Open recent apps"
         "wait" -> "Wait"
         else -> action
+    }
+
+    /**
+     * Tries the selected model, then the default and the free backups, for one AI call.
+     * Returns the reply and the model that produced it.
+     */
+    private suspend fun chatWithFallback(
+        key: String,
+        preferred: String,
+        messages: List<OpenRouter.Message>
+    ): Pair<String, String> {
+        val candidates = Models.planCandidates(preferred)
+        var firstKind: FailKind? = null
+        var lastError: OpenRouterException? = null
+        for ((index, model) in candidates.withIndex()) {
+            try {
+                val reply = OpenRouter.chat(key, model, messages)
+                if (index > 0 && firstKind != null && Models.shouldPersistFallback(firstKind)) {
+                    Prefs.model = model
+                }
+                return reply to model
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: OpenRouterException) {
+                if (index == 0) firstKind = e.kind
+                lastError = e
+                if (!Models.shouldFallback(e.kind)) throw e
+            }
+        }
+        throw lastError ?: OpenRouterException(FailKind.UNKNOWN, null, "no models")
     }
 
     private suspend fun perform(ctx: Context, action: String, arg: String, watch: Boolean): StepResult {
@@ -140,6 +137,7 @@ $modeText
                 var found = acc.clickByText(arg)
                 var tries = 0
                 while (!found && tries < 4) {
+                    coroutineContext.ensureActive()
                     if (!acc.scroll(true)) break
                     delay(500)
                     found = acc.clickByText(arg)
@@ -164,25 +162,30 @@ $modeText
             return StepResult(false, "No element labeled '$arg' was found to long-press.")
         }
         if (action == "type_text" && !ok) {
-            return StepResult(false, "No text field was focused to type into.")
+            return StepResult(false, "The text could not be typed into a field.")
         }
         delay(350)
         return if (ok) StepResult(true, "Done: ${stepLabel(action, arg)}.") else StepResult(false, "Step failed: ${stepLabel(action, arg)}.")
     }
 
     /**
-     * Runs one user command. Calls [onSay] with sentences to show/speak and
-     * [onStep] with step labels. Returns the full reply text.
+     * Runs one user command. Calls [onSay] with sentences to show/speak, [onStep] with step labels,
+     * [onError] when the command ends in failure, and [onOffline] when the network is not available.
+     * Returns the full reply text.
      */
     suspend fun run(
         ctx: Context,
         command: String,
         onSay: (String) -> Unit,
-        onStep: (String) -> Unit
+        onStep: (String) -> Unit,
+        onError: (String) -> Unit = {},
+        onOffline: () -> Unit = {}
     ): String = withContext(Dispatchers.Default) {
         val key = Prefs.apiKey
         if (key.isBlank()) {
-            return@withContext "I need an OpenRouter key first. Open Settings, paste your key, and tap Save."
+            val msg = "I need an OpenRouter key first. Open Settings, paste your key, and tap Save."
+            onError(msg)
+            return@withContext msg
         }
         val name = Prefs.assistantName
         val watch = Prefs.mode == "watch"
@@ -191,39 +194,110 @@ $modeText
         messages.add(OpenRouter.Message("user", command))
 
         val said = StringBuilder()
+        fun addSay(msg: String) {
+            val clean = JsonReply.clean(msg, 900)
+            if (clean.isBlank()) return
+            if (said.isNotEmpty()) said.append(" ")
+            said.append(clean)
+            onSay(clean)
+        }
+        fun finishFailure(kind: FailKind): String {
+            val msg = Models.failureMessage(kind)
+            if (kind == FailKind.NETWORK) onOffline()
+            onError(msg)
+            addSay(msg)
+            return said.toString().trim()
+        }
+
+        var activeModel = Models.sanitizeModel(Prefs.model)
         var failures = 0
-        for (step in 0 until 8) {
-            val raw = try {
-                OpenRouter.chat(key, Prefs.model, messages)
-            } catch (e: Exception) {
-                val msg = friendlyError(e)
-                onSay(msg)
-                return@withContext if (said.isEmpty()) msg else "$said $msg"
+        var lastStep: String? = null
+        var finished = false
+
+        for (step in 0 until MAX_STEPS) {
+            coroutineContext.ensureActive()
+            var raw = try {
+                val (reply, used) = chatWithFallback(key, activeModel, messages)
+                activeModel = used
+                reply
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: OpenRouterException) {
+                return@withContext finishFailure(e.kind)
             }
             messages.add(OpenRouter.Message("assistant", raw))
-            val obj = extractJson(raw)
-            val say = obj?.optString("say")?.trim().orEmpty()
-            val action = obj?.optString("action")?.trim()?.lowercase().orEmpty()
-            val arg = obj?.optString("arg")?.trim().orEmpty()
-
-            if (say.isNotEmpty()) {
-                if (said.isNotEmpty()) said.append(" ")
-                said.append(say)
-                onSay(say)
-            }
-            if (obj == null) {
-                if (say.isEmpty()) {
-                    val plain = raw.trim()
-                    if (said.isNotEmpty()) said.append(" ")
-                    said.append(plain)
-                    onSay(plain)
+            var reply = JsonReply.parse(raw)
+            if (reply == null) {
+                // One repair attempt with a short format reminder.
+                coroutineContext.ensureActive()
+                messages.add(OpenRouter.Message("user", JsonReply.REPAIR_PROMPT))
+                raw = try {
+                    val (fixed, used) = chatWithFallback(key, activeModel, messages)
+                    activeModel = used
+                    fixed
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: OpenRouterException) {
+                    return@withContext finishFailure(e.kind)
                 }
+                messages.add(OpenRouter.Message("assistant", raw))
+                reply = JsonReply.parse(raw)
+            }
+            if (reply == null) {
+                val plain = JsonReply.safePlainText(raw)
+                if (plain != null) {
+                    addSay(plain)
+                    finished = true
+                    break
+                }
+                return@withContext finishFailure(FailKind.UNKNOWN)
+            }
+            if (reply.say.isNotEmpty()) addSay(reply.say)
+            val action = reply.action
+            if (action.isEmpty() || action == "none" || action == "done") {
+                finished = true
                 break
             }
-            if (action.isEmpty() || action == "none" || action == "done") break
-
-            onStep(stepLabel(action, arg))
-            val result = perform(ctx, action, arg, watch)
+            if (action !in ALLOWED_ACTIONS) {
+                failures++
+                messages.add(
+                    OpenRouter.Message(
+                        "user",
+                        "Observation: Unknown action '$action'. Use one of: ${ALLOWED_ACTIONS.joinToString(", ")}."
+                    )
+                )
+                if (failures >= 2) {
+                    val msg = "I stopped because the AI gave unknown actions."
+                    onError(msg)
+                    addSay(msg)
+                    finished = true
+                    break
+                }
+                continue
+            }
+            val stepKey = "$action|${reply.arg}"
+            if (stepKey == lastStep) {
+                failures++
+                messages.add(
+                    OpenRouter.Message(
+                        "user",
+                        "Observation: You already tried that exact step. Choose a different action or finish with action none."
+                    )
+                )
+                if (failures >= 2) {
+                    val msg = "I stopped because the same step was about to repeat."
+                    onError(msg)
+                    addSay(msg)
+                    finished = true
+                    break
+                }
+                continue
+            }
+            lastStep = stepKey
+            onStep(stepLabel(action, reply.arg))
+            coroutineContext.ensureActive()
+            val result = perform(ctx, action, reply.arg, watch)
+            coroutineContext.ensureActive()
             if (result.ok) failures = 0 else failures++
 
             val screen = withContext(Dispatchers.Main) {
@@ -239,29 +313,59 @@ $modeText
             )
             if (failures >= 2) {
                 val msg = "I stopped because steps kept failing. Last problem: ${result.message}"
-                if (said.isNotEmpty()) said.append(" ")
-                said.append(msg)
-                onSay(msg)
+                onError(msg)
+                addSay(msg)
+                finished = true
                 break
             }
         }
+        if (!finished) {
+            addSay("I stopped after $MAX_STEPS steps to stay safe. Tell me to continue if you want more.")
+        }
         val out = said.toString().trim()
-        if (out.isEmpty()) "I could not finish that. Try a simpler command." else out
+        if (out.isEmpty()) {
+            onError("empty result")
+            "I could not finish that. Try a simpler command."
+        } else {
+            out
+        }
+    }
+
+    private fun isInstalled(ctx: Context, pkg: String): Boolean = try {
+        ctx.packageManager.getApplicationInfo(pkg, 0)
+        true
+    } catch (e: Exception) {
+        false
+    }
+
+    private suspend fun waitUntilRemoved(ctx: Context, pkg: String, attempts: Int, delayMs: Long): Boolean {
+        repeat(attempts) {
+            if (!isInstalled(ctx, pkg)) return true
+            delay(delayMs)
+        }
+        return !isInstalled(ctx, pkg)
     }
 
     /**
      * Runs the delete-app flow after the two confirmations.
-     * Opens the app info screen and lets accessibility tap Uninstall (and OK).
+     * Opens the app info screen, lets accessibility tap Uninstall and the confirm button,
+     * then checks that the app is really gone.
      */
-    suspend fun deleteApp(ctx: Context, appName: String): String = withContext(Dispatchers.Main) {
+    suspend fun deleteApp(ctx: Context, appName: String): String = withContext(Dispatchers.Default) {
         val pkg = AppLauncher.findPackage(ctx, appName)
             ?: return@withContext "I could not find an app named \"$appName\"."
+        if (pkg == ctx.packageName) {
+            return@withContext "I cannot delete myself."
+        }
+        if (!isInstalled(ctx, pkg)) {
+            return@withContext "$appName is not installed."
+        }
         val i = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$pkg"))
         i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         try {
             ctx.startActivity(i)
         } catch (e: Exception) {
-            return@withContext "I could not open the app info for \"$appName\": ${e.message}"
+            return@withContext "I could not open the app info for \"$appName\"."
         }
         val acc = JessAccessibilityService.instance
         if (acc == null) {
@@ -274,8 +378,19 @@ $modeText
         if (!tapped) {
             return@withContext "I opened the app info for $appName, but I could not find the Uninstall button. Please tap it yourself."
         }
-        delay(1800)
-        acc.clickByText("OK")
-        return@withContext "I opened the app info for $appName and tapped Uninstall. If Android asks you, tap OK to finish."
+        delay(1500)
+        for (label in listOf("OK", "Uninstall", "UNINSTALL", "Remove", "Confirm")) {
+            if (!isInstalled(ctx, pkg)) break
+            if (acc.clickByText(label)) {
+                delay(800)
+                break
+            }
+        }
+        val removed = waitUntilRemoved(ctx, pkg, attempts = 5, delayMs = 700)
+        if (removed) {
+            "Uninstalled $appName."
+        } else {
+            "I could not finish removing $appName. Please tap Uninstall and OK yourself."
+        }
     }
 }
