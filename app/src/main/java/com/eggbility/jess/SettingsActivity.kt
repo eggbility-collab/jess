@@ -1,6 +1,7 @@
 package com.eggbility.jess
 
 import android.Manifest
+import android.app.NotificationManager
 import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -9,6 +10,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.view.View
 import android.widget.Button
 import android.widget.EditText
 import android.widget.RadioGroup
@@ -36,11 +38,13 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var rgMode: RadioGroup
     private lateinit var rgSens: RadioGroup
     private lateinit var tvPicStatus: TextView
+    private lateinit var tvStorageWarning: TextView
     private lateinit var tvPermMic: TextView
     private lateinit var tvPermAccess: TextView
     private lateinit var tvPermOverlay: TextView
     private lateinit var tvPermBattery: TextView
     private lateinit var tvPermNotif: TextView
+    private lateinit var tvPermFullscreen: TextView
     private lateinit var tvWakeStatus: TextView
     private lateinit var btnFreeModels: Button
 
@@ -61,11 +65,13 @@ class SettingsActivity : AppCompatActivity() {
         rgMode = findViewById(R.id.rgMode)
         rgSens = findViewById(R.id.rgSens)
         tvPicStatus = findViewById(R.id.tvPicStatus)
+        tvStorageWarning = findViewById(R.id.tvStorageWarning)
         tvPermMic = findViewById(R.id.tvPermMic)
         tvPermAccess = findViewById(R.id.tvPermAccess)
         tvPermOverlay = findViewById(R.id.tvPermOverlay)
         tvPermBattery = findViewById(R.id.tvPermBattery)
         tvPermNotif = findViewById(R.id.tvPermNotif)
+        tvPermFullscreen = findViewById(R.id.tvPermFullscreen)
         tvWakeStatus = findViewById(R.id.tvWakeStatus)
         btnFreeModels = findViewById(R.id.btnFreeModels)
 
@@ -127,6 +133,34 @@ class SettingsActivity : AppCompatActivity() {
                 Toast.makeText(this, "Notifications are already allowed.", Toast.LENGTH_SHORT).show()
             }
         }
+        findViewById<Button>(R.id.btnPermFullscreen).setOnClickListener {
+            openFullScreenSetting()
+        }
+    }
+
+    private fun openFullScreenSetting() {
+        if (Build.VERSION.SDK_INT >= 34) {
+            try {
+                startActivity(
+                    Intent(
+                        Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT,
+                        Uri.parse("package:$packageName")
+                    )
+                )
+                return
+            } catch (e: Exception) {
+            }
+        }
+        try {
+            startActivity(
+                Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:$packageName")
+                )
+            )
+        } catch (e: Exception) {
+            Toast.makeText(this, "Open phone Settings > Apps > Didi boi to allow full-screen alerts.", Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun loadFields() {
@@ -148,12 +182,20 @@ class SettingsActivity : AppCompatActivity() {
         } else {
             "Picture: default app icon"
         }
+        val err = Prefs.storageError
+        if (err != null) {
+            tvStorageWarning.text = err
+            tvStorageWarning.visibility = View.VISIBLE
+        } else {
+            tvStorageWarning.visibility = View.GONE
+        }
     }
 
     private fun save() {
+        val typedModel = etModel.text.toString().trim()
         Prefs.assistantName = etName.text.toString()
         Prefs.apiKey = etKey.text.toString()
-        Prefs.model = etModel.text.toString()
+        Prefs.model = typedModel
         Prefs.wakePhrase = etWakePhrase.text.toString()
         Prefs.wakeEnabled = swWake.isChecked
         Prefs.mode = if (rgMode.checkedRadioButtonId == R.id.rbBackground) "background" else "watch"
@@ -163,15 +205,27 @@ class SettingsActivity : AppCompatActivity() {
             else -> 1
         }
         etName.setText(Prefs.assistantName)
+        etKey.setText(Prefs.apiKey)
         etModel.setText(Prefs.model)
         etWakePhrase.setText(Prefs.wakePhrase)
-        Toast.makeText(this, "Saved", Toast.LENGTH_SHORT).show()
+        if (typedModel.isNotEmpty() && typedModel != Prefs.model) {
+            Toast.makeText(this, "Only free chat models are allowed. Model set to ${Prefs.model}.", Toast.LENGTH_LONG).show()
+        } else {
+            Toast.makeText(this, "Saved", Toast.LENGTH_SHORT).show()
+        }
+        val err = Prefs.storageError
+        if (err != null) {
+            Toast.makeText(this, err, Toast.LENGTH_LONG).show()
+        }
         if (Prefs.wakeEnabled && !hasMic()) {
             Toast.makeText(this, "Wake phrase also needs microphone permission.", Toast.LENGTH_LONG).show()
         }
         try {
             JessService.restart(applicationContext)
         } catch (e: Exception) {
+        }
+        if (Prefs.wakeEnabled && Build.VERSION.SDK_INT >= 33 && !hasNotif()) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 22)
         }
         refreshStatus()
     }
@@ -196,7 +250,7 @@ class SettingsActivity : AppCompatActivity() {
                 return@launch
             }
             AlertDialog.Builder(this@SettingsActivity)
-                .setTitle("Pick a free model")
+                .setTitle("Pick a free chat model")
                 .setItems(models.toTypedArray()) { _, which ->
                     etModel.setText(models[which])
                     Toast.makeText(this@SettingsActivity, "Model selected. Tap Save settings.", Toast.LENGTH_SHORT).show()
@@ -236,6 +290,12 @@ class SettingsActivity : AppCompatActivity() {
     private fun hasMic(): Boolean =
         ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
+    private fun hasNotif(): Boolean = try {
+        NotificationManagerCompat.from(this).areNotificationsEnabled()
+    } catch (e: Exception) {
+        false
+    }
+
     private fun isAccessibilityEnabled(): Boolean {
         val expected = ComponentName(this, JessAccessibilityService::class.java).flattenToString()
         val enabled = try {
@@ -266,17 +326,25 @@ class SettingsActivity : AppCompatActivity() {
             false
         }
         tvPermBattery.text = "Battery unrestricted: ${if (battery) on else off}"
-        val notif = try {
-            NotificationManagerCompat.from(this).areNotificationsEnabled()
-        } catch (e: Exception) {
-            false
+        tvPermNotif.text = "Notifications: ${if (hasNotif()) on else off}"
+        val fullscreen = if (Build.VERSION.SDK_INT >= 34) {
+            try {
+                (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).canUseFullScreenIntent()
+            } catch (e: Exception) {
+                false
+            }
+        } else {
+            true
         }
-        tvPermNotif.text = "Notifications: ${if (notif) on else off}"
+        tvPermFullscreen.text = "Full-screen wake alert: ${if (fullscreen) on else off}"
 
         val phrase = Prefs.wakePhrase
+        val svcErr = JessService.startError
         tvWakeStatus.text = when {
             !Prefs.wakeEnabled -> "Wake phrase: OFF (turn on the switch above and tap Save settings)"
             !hasMic() -> "Wake phrase: ON but waiting for microphone permission"
+            svcErr != null -> "Wake phrase: problem - $svcErr"
+            !hasNotif() -> "Wake phrase: ON, but notifications are off. Allow notifications so the wake alert can show."
             JessService.running -> "Wake phrase: ON, listening for \"$phrase\" in the background"
             else -> "Wake phrase: ON, service starting... (reopen this screen to check)"
         }
