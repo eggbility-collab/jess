@@ -21,10 +21,20 @@
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
-            android:text="Jess"
+            android:text="Didi boi"
             android:textColor="#111827"
             android:textSize="24sp"
             android:textStyle="bold" />
+
+        <Button
+            android:id="@+id/btnStop"
+            style="?attr/materialButtonOutlinedStyle"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginEnd="6dp"
+            android:enabled="false"
+            android:minWidth="0dp"
+            android:text="Stop" />
 
         <Button
             android:id="@+id/btnSettings"
@@ -71,7 +81,7 @@
         android:paddingEnd="16dp"
         android:paddingBottom="4dp"
         android:maxLines="2"
-        android:text=""
+        android:text="Idle"
         android:textColor="#6B7280"
         android:textSize="12sp" />
 
