@@ -1,0 +1,65 @@
+name: Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    name: Build debug APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build debug APK
+        run: |
+          gradle assembleDebug --no-daemon --max-workers=2 --stacktrace 2>&1 | tee "$RUNNER_TEMP/gradle.log"
+          test -f app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Name the APK
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk jess-debug.apk
+          ls -lh jess-debug.apk
+          BYTES=$(stat -c%s jess-debug.apk)
+          MB=$((BYTES / 1024 / 1024))
+          echo "### APK: jess-debug.apk -- ${MB} MB" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: jess-debug-apk
+          path: jess-debug.apk
+          if-no-files-found: error
+
+      - name: Publish to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: apk-latest
+          name: Jess APK (latest)
+          body: |
+            Debug APK for Jess, built automatically by GitHub Actions.
+
+            Download `jess-debug.apk` on the phone and open it to install.
+          files: jess-debug.apk
+          overwrite_files: true
+          make_latest: true
