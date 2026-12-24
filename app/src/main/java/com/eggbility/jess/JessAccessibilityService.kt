@@ -16,10 +16,16 @@ import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.TextView
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Reads the screen accessibility tree and performs taps, long-presses, typing,
  * scrolling and global actions (back / home / recents) for the assistant.
+ *
+ * Action methods may block briefly while a gesture completes. Call them from a
+ * background thread, not from the main thread.
  */
 class JessAccessibilityService : AccessibilityService() {
 
@@ -88,7 +94,12 @@ class JessAccessibilityService : AccessibilityService() {
 
     private fun collectLines(n: AccessibilityNodeInfo?, out: MutableList<String>, depth: Int) {
         if (n == null || out.size > 120 || depth > 30) return
-        val text = n.text?.toString()?.trim().orEmpty()
+        val pass = try {
+            n.isPassword
+        } catch (e: Exception) {
+            false
+        }
+        val text = if (pass) "\u2022\u2022\u2022\u2022" else n.text?.toString()?.trim().orEmpty()
         val desc = n.contentDescription?.toString()?.trim().orEmpty()
         val hint = try {
             n.hintText?.toString()?.trim().orEmpty()
@@ -139,23 +150,57 @@ class JessAccessibilityService : AccessibilityService() {
         return list
     }
 
-    /** Best matching node: exact label beats partial label. */
+    private fun screenRect(): Rect {
+        val dm = resources.displayMetrics
+        return Rect(0, 0, dm.widthPixels, dm.heightPixels)
+    }
+
+    private fun visibleRect(n: AccessibilityNodeInfo): Rect? {
+        val r = Rect()
+        val ok = try {
+            n.getBoundsInScreen(r)
+            true
+        } catch (e: Exception) {
+            false
+        }
+        if (!ok || r.width() <= 0 || r.height() <= 0) return null
+        if (!Rect.intersects(screenRect(), r)) return null
+        return r
+    }
+
+    private fun isVisibleOnScreen(n: AccessibilityNodeInfo): Boolean {
+        val visible = try {
+            n.isVisibleToUser
+        } catch (e: Exception) {
+            true
+        }
+        if (!visible) return false
+        return visibleRect(n) != null
+    }
+
+    /** Best visible matching node: exact label beats partial, clickable beats not clickable. */
     fun findNode(query: String): AccessibilityNodeInfo? {
         val q = query.lowercase().trim()
         if (q.isEmpty()) return null
         var best: AccessibilityNodeInfo? = null
         var bestScore = Int.MAX_VALUE
         for (n in allNodes()) {
+            if (!isVisibleOnScreen(n)) continue
+            val rect = visibleRect(n) ?: continue
             for (l in labelsOf(n)) {
                 val low = l.lowercase().trim()
-                val score = when {
+                val base = when {
                     low == q -> 1
                     low.startsWith(q) -> 2
                     low.contains(q) -> 3
                     q.length >= 5 && low.length >= 5 && low.contains(q.take(5)) -> 4
                     else -> 0
                 }
-                if (score in 1 until bestScore) {
+                if (base == 0) continue
+                val clickable = clickableTarget(n).isClickable
+                // Prefer clickable targets, then higher on screen.
+                val score = base * 100 + (if (clickable) 0 else 20) + (rect.top / 200).coerceIn(0, 19)
+                if (score < bestScore) {
                     bestScore = score
                     best = n
                 }
@@ -175,25 +220,37 @@ class JessAccessibilityService : AccessibilityService() {
         return n
     }
 
-    private fun visibleRect(n: AccessibilityNodeInfo): Rect? {
-        val r = Rect()
-        val ok = try {
-            n.getBoundsInScreen(r)
-            true
-        } catch (e: Exception) {
-            false
-        }
-        return if (ok && r.width() > 0 && r.height() > 0) r else null
-    }
+    /** Dispatches a tap or long-press and waits for the gesture result callback. */
+    private fun gestureAt(x: Float, y: Float, durationMs: Long): Boolean {
+        val latch = CountDownLatch(1)
+        val completed = AtomicBoolean(false)
+        val posted = mainHandler.post {
+            try {
+                val path = Path()
+                path.moveTo(x, y)
+                val stroke = GestureDescription.StrokeDescription(path, 0, durationMs)
+                val gesture = GestureDescription.Builder().addStroke(stroke).build()
+                val dispatched = dispatchGesture(gesture, object : GestureResultCallback() {
+                    override fun onCompleted(gestureDescription: GestureDescription?) {
+                        completed.set(true)
+                        latch.countDown()
+                    }
 
-    private fun tapAt(x: Float, y: Float, durationMs: Long): Boolean {
+                    override fun onCancelled(gestureDescription: GestureDescription?) {
+                        latch.countDown()
+                    }
+                }, null)
+                if (!dispatched) latch.countDown()
+            } catch (e: Exception) {
+                latch.countDown()
+            }
+        }
+        if (!posted) return false
         return try {
-            val path = Path()
-            path.moveTo(x, y)
-            val stroke = GestureDescription.StrokeDescription(path, 0, durationMs)
-            val gesture = GestureDescription.Builder().addStroke(stroke).build()
-            dispatchGesture(gesture, null, null)
-        } catch (e: Exception) {
+            latch.await(1200, TimeUnit.MILLISECONDS)
+            completed.get()
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
             false
         }
     }
@@ -212,7 +269,7 @@ class JessAccessibilityService : AccessibilityService() {
         }
         if (ok) return true
         val r = visibleRect(target) ?: return false
-        return tapAt(r.exactCenterX(), r.exactCenterY(), 60)
+        return gestureAt(r.exactCenterX(), r.exactCenterY(), 60)
     }
 
     fun longPressByText(query: String): Boolean {
@@ -229,26 +286,39 @@ class JessAccessibilityService : AccessibilityService() {
         }
         if (ok) return true
         val r = visibleRect(target) ?: return false
-        return tapAt(r.exactCenterX(), r.exactCenterY(), 750)
+        return gestureAt(r.exactCenterX(), r.exactCenterY(), 750)
     }
 
+    /**
+     * Adds text to the focused (or first visible) editable field. If the field already has
+     * text, the new text is appended at the end. Returns true only after the text is verified.
+     */
     fun typeText(text: String): Boolean {
         val r = root() ?: return false
-        val editable = findEditable(r, requireFocused = true) ?: findEditable(r, requireFocused = false) ?: return false
-        try {
-            if (!editable.isEditable) return false
+        val editable = findEditable(r, requireFocused = true)
+            ?: findEditable(r, requireFocused = false)
+            ?: return false
+        if (!isVisibleOnScreen(editable)) return false
+        return try {
+            val existing = editable.text?.toString().orEmpty()
+            val combined = if (existing.isEmpty()) text else existing + text
             editable.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
             val args = Bundle()
-            args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
-            return editable.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+            args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, combined)
+            val ok = editable.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+            if (!ok) return false
+            val now = root()
+            val check = findEditable(now, requireFocused = true) ?: findEditable(now, requireFocused = false)
+            val got = check?.text?.toString().orEmpty()
+            got == combined || (text.isNotEmpty() && got.contains(text))
         } catch (e: Exception) {
-            return false
+            false
         }
     }
 
     private fun findEditable(n: AccessibilityNodeInfo?, requireFocused: Boolean): AccessibilityNodeInfo? {
         if (n == null) return null
-        if (n.isEditable && (!requireFocused || n.isFocused)) return n
+        if (n.isEditable && (!requireFocused || n.isFocused) && isVisibleOnScreen(n)) return n
         for (i in 0 until n.childCount) {
             val found = findEditable(n.getChild(i), requireFocused)
             if (found != null) return found
@@ -283,7 +353,7 @@ class JessAccessibilityService : AccessibilityService() {
     fun globalHome(): Boolean = performGlobalAction(GLOBAL_ACTION_HOME)
     fun globalRecents(): Boolean = performGlobalAction(GLOBAL_ACTION_RECENTS)
 
-    /** Small step label shown on screen while Jess works in "watch" mode. */
+    /** Small step label shown on screen while Didi boi works in "watch" mode. */
     fun showHud(text: String) {
         mainHandler.post {
             try {
