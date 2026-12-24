@@ -28,6 +28,12 @@
             android:text="Save settings" />
 
         <TextView
+            android:id="@+id/tvStorageWarning"
+            style="@style/HelperText"
+            android:textColor="#B91C1C"
+            android:visibility="gone" />
+
+        <TextView
             style="@style/SectionHeader"
             android:text="Assistant" />
 
@@ -38,7 +44,7 @@
         <EditText
             android:id="@+id/etName"
             style="@style/FieldInput"
-            android:hint="Jess"
+            android:hint="Didi boi"
             android:inputType="textPersonName"
             android:maxLength="24" />
 
@@ -98,7 +104,7 @@
         <EditText
             android:id="@+id/etModel"
             style="@style/FieldInput"
-            android:hint="meta-llama/llama-3.3-70b-instruct:free"
+            android:hint="z-ai/glm-5.3:free"
             android:inputType="text" />
 
         <Button
@@ -251,6 +257,18 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:text="Allow notifications" />
+
+        <TextView
+            android:id="@+id/tvPermFullscreen"
+            style="@style/PermStatus"
+            android:text="Full-screen wake alert: checking..." />
+
+        <Button
+            android:id="@+id/btnPermFullscreen"
+            style="?attr/materialButtonOutlinedStyle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Allow full-screen wake alert" />
 
         <TextView
             android:id="@+id/tvWakeStatus"

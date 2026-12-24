@@ -4,26 +4,41 @@ import android.content.Context
 import android.content.SharedPreferences
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
+import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * All settings live on the device only. The OpenRouter key is stored in
- * EncryptedSharedPreferences and is never written to logs or files.
+ * EncryptedSharedPreferences and is never written to logs, files or plaintext preferences.
+ *
+ * If encrypted storage cannot be opened, settings (including the key) are kept in memory
+ * for the current session only. The user is told clearly. Plaintext is never written.
  */
 object Prefs {
     private const val FILE = "jess_secure_prefs"
-    private const val DEFAULT_MODEL = "meta-llama/llama-3.3-70b-instruct:free"
-    private const val DEFAULT_NAME = "Jess"
-    private const val DEFAULT_WAKE = "yo"
+    private const val LEGACY_FILE = "jess_prefs_fallback"
 
     @Volatile
     private var sp: SharedPreferences? = null
+
+    @Volatile
+    private var appContext: Context? = null
+
+    /** Non-null when encrypted storage failed and memory-only mode is active. */
+    @Volatile
+    var storageError: String? = null
+        private set
+
+    /** Session-only store, used only when encrypted storage is not available. */
+    private val mem = ConcurrentHashMap<String, Any>()
 
     fun init(ctx: Context) {
         if (sp != null) return
         synchronized(this) {
             if (sp != null) return
             val app = ctx.applicationContext
-            sp = try {
+            appContext = app
+            val opened = try {
                 val key = MasterKey.Builder(app)
                     .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
                     .build()
@@ -35,44 +50,210 @@ object Prefs {
                     EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
                 )
             } catch (e: Exception) {
-                app.getSharedPreferences("jess_prefs_fallback", Context.MODE_PRIVATE)
+                null
+            }
+            sp = opened
+            if (opened != null) {
+                storageError = null
+                migrateLegacy(app, opened)
+                migrateOldDefaults(opened)
+                // Keep settings entered during a memory-only session, if any.
+                if (mem.isNotEmpty()) {
+                    try {
+                        val ed = opened.edit()
+                        for ((k, v) in mem) {
+                            when (v) {
+                                is String -> ed.putString(k, v)
+                                is Boolean -> ed.putBoolean(k, v)
+                                is Int -> ed.putInt(k, v)
+                            }
+                        }
+                        if (ed.commit()) mem.clear()
+                    } catch (e: Exception) {
+                    }
+                }
+            } else {
+                storageError = app.getString(R.string.secure_storage_error)
             }
         }
     }
 
-    private fun p(): SharedPreferences {
-        val s = sp
-        if (s == null) throw IllegalStateException("Prefs not ready")
-        return s
+    val isMemoryOnly: Boolean
+        get() = sp == null
+
+    /** Move an old plaintext fallback file into encrypted storage, then delete it. */
+    private fun migrateLegacy(app: Context, secure: SharedPreferences) {
+        val legacyFile = File(app.applicationInfo.dataDir, "shared_prefs/$LEGACY_FILE.xml")
+        if (!legacyFile.exists()) return
+        val legacy = try {
+            app.getSharedPreferences(LEGACY_FILE, Context.MODE_PRIVATE)
+        } catch (e: Exception) {
+            null
+        }
+        val entries = try {
+            legacy?.all.orEmpty()
+        } catch (e: Exception) {
+            emptyMap<String, Any?>()
+        }
+        val clean = PrefsLogic.migrateLegacyEntries(entries)
+        val ok = try {
+            val ed = secure.edit()
+            for ((k, v) in clean) {
+                when (v) {
+                    is String -> ed.putString(k, v)
+                    is Boolean -> ed.putBoolean(k, v)
+                    is Int -> ed.putInt(k, v)
+                }
+            }
+            ed.commit()
+        } catch (e: Exception) {
+            false
+        }
+        if (PrefsLogic.shouldDeleteLegacyFile(hasLegacy = true, migratedAllOk = ok)) {
+            try {
+                legacy?.edit()?.clear()?.commit()
+            } catch (e: Exception) {
+            }
+            try {
+                app.deleteSharedPreferences(LEGACY_FILE)
+            } catch (e: Exception) {
+            }
+            try {
+                legacyFile.delete()
+            } catch (e: Exception) {
+            }
+        }
     }
 
+    /** Move old default name and dead/invalid model values to the new defaults. */
+    private fun migrateOldDefaults(secure: SharedPreferences) {
+        try {
+            val storedName = secure.getString("assistant_name", null)
+            if (storedName != null) {
+                val fixed = PrefsLogic.sanitizeAssistantName(storedName)
+                if (fixed != storedName) secure.edit().putString("assistant_name", fixed).apply()
+            }
+            val storedModel = secure.getString("model", null)
+            if (storedModel != null) {
+                val fixed = Models.sanitizeModel(storedModel)
+                if (fixed != storedModel) secure.edit().putString("model", fixed).apply()
+            }
+        } catch (e: Exception) {
+        }
+    }
+
+    // ---- storage helpers ----
+
+    private fun rawString(key: String, def: String): String {
+        val s = sp
+        return if (s != null) {
+            try {
+                s.getString(key, def) ?: def
+            } catch (e: Exception) {
+                def
+            }
+        } else {
+            (mem[key] as? String) ?: def
+        }
+    }
+
+    private fun rawBool(key: String, def: Boolean): Boolean {
+        val s = sp
+        return if (s != null) {
+            try {
+                s.getBoolean(key, def)
+            } catch (e: Exception) {
+                def
+            }
+        } else {
+            (mem[key] as? Boolean) ?: def
+        }
+    }
+
+    private fun rawInt(key: String, def: Int): Int {
+        val s = sp
+        return if (s != null) {
+            try {
+                s.getInt(key, def)
+            } catch (e: Exception) {
+                def
+            }
+        } else {
+            (mem[key] as? Int) ?: def
+        }
+    }
+
+    private fun putString(key: String, value: String) {
+        val s = sp
+        if (s != null) {
+            try {
+                s.edit().putString(key, value).apply()
+            } catch (e: Exception) {
+            }
+        } else {
+            mem[key] = value
+        }
+    }
+
+    private fun putBool(key: String, value: Boolean) {
+        val s = sp
+        if (s != null) {
+            try {
+                s.edit().putBoolean(key, value).apply()
+            } catch (e: Exception) {
+            }
+        } else {
+            mem[key] = value
+        }
+    }
+
+    private fun putInt(key: String, value: Int) {
+        val s = sp
+        if (s != null) {
+            try {
+                s.edit().putInt(key, value).apply()
+            } catch (e: Exception) {
+            }
+        } else {
+            mem[key] = value
+        }
+    }
+
+    // ---- settings ----
+
+    /** OpenRouter key. In memory only when encrypted storage is unavailable. Never logged. */
     var apiKey: String
-        get() = p().getString("api_key", "") ?: ""
-        set(v) { p().edit().putString("api_key", v.trim()).apply() }
+        get() = rawString("api_key", "").trim()
+        set(v) { putString("api_key", v.trim()) }
 
     var model: String
-        get() = p().getString("model", DEFAULT_MODEL)?.trim()?.takeIf { it.isNotEmpty() } ?: DEFAULT_MODEL
-        set(v) { p().edit().putString("model", v.trim().ifEmpty { DEFAULT_MODEL }).apply() }
+        get() = Models.sanitizeModel(rawString("model", Models.DEFAULT_MODEL))
+        set(v) { putString("model", Models.sanitizeModel(v)) }
 
     var assistantName: String
-        get() = p().getString("assistant_name", DEFAULT_NAME)?.trim()?.takeIf { it.isNotEmpty() } ?: DEFAULT_NAME
-        set(v) { p().edit().putString("assistant_name", v.trim().ifEmpty { DEFAULT_NAME }).apply() }
+        get() = PrefsLogic.sanitizeAssistantName(rawString("assistant_name", ""))
+        set(v) { putString("assistant_name", PrefsLogic.sanitizeAssistantName(v)) }
 
     /** "watch" or "background" */
     var mode: String
-        get() = p().getString("mode", "watch") ?: "watch"
-        set(v) { p().edit().putString("mode", if (v == "background") "background" else "watch").apply() }
+        get() = PrefsLogic.sanitizeMode(rawString("mode", "watch"))
+        set(v) { putString("mode", PrefsLogic.sanitizeMode(v)) }
 
     var wakeEnabled: Boolean
-        get() = p().getBoolean("wake_enabled", false)
-        set(v) { p().edit().putBoolean("wake_enabled", v).apply() }
+        get() = rawBool("wake_enabled", false)
+        set(v) { putBool("wake_enabled", v) }
 
     var wakePhrase: String
-        get() = p().getString("wake_phrase", DEFAULT_WAKE)?.trim()?.takeIf { it.isNotEmpty() } ?: DEFAULT_WAKE
-        set(v) { p().edit().putString("wake_phrase", v.trim().ifEmpty { DEFAULT_WAKE }).apply() }
+        get() = rawString("wake_phrase", "yo").trim().ifEmpty { "yo" }
+        set(v) { putString("wake_phrase", v.trim().ifEmpty { "yo" }) }
 
     /** 0 = low, 1 = medium, 2 = high */
     var wakeSensitivity: Int
-        get() = p().getInt("wake_sensitivity", 1).coerceIn(0, 2)
-        set(v) { p().edit().putInt("wake_sensitivity", v.coerceIn(0, 2)).apply() }
+        get() = PrefsLogic.sanitizeSensitivity(rawInt("wake_sensitivity", 1))
+        set(v) { putInt("wake_sensitivity", PrefsLogic.sanitizeSensitivity(v)) }
+
+    /** True after the first-run notification permission prompt was shown. */
+    var notificationsAsked: Boolean
+        get() = rawBool("notifications_asked", false)
+        set(v) { putBool("notifications_asked", v) }
 }

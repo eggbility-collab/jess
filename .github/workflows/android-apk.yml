@@ -33,7 +33,6 @@ jobs:
 
       - name: Run unit tests and build debug APK
         run: |
-          if [ ! -f gradle/wrapper/gradle-wrapper.jar ]; then gradle wrapper --gradle-version 8.9 --distribution-type bin --no-daemon; fi
           chmod +x ./gradlew
           ./gradlew testDebugUnitTest assembleDebug --no-daemon --max-workers=2 --stacktrace 2>&1 | tee "$RUNNER_TEMP/gradle.log"
           test -f app/build/outputs/apk/debug/app-debug.apk
