@@ -1,0 +1,270 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="#F7F7FA"
+    android:fitsSystemWindows="true">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="16dp">
+
+        <TextView
+            android:id="@+id/tvSettingsTitle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Settings"
+            android:textColor="#111827"
+            android:textSize="24sp"
+            android:textStyle="bold" />
+
+        <Button
+            android:id="@+id/btnSave"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:text="Save settings" />
+
+        <TextView
+            style="@style/SectionHeader"
+            android:text="Assistant" />
+
+        <TextView
+            style="@style/FieldLabel"
+            android:text="Assistant name" />
+
+        <EditText
+            android:id="@+id/etName"
+            style="@style/FieldInput"
+            android:hint="Jess"
+            android:inputType="textPersonName"
+            android:maxLength="24" />
+
+        <TextView
+            style="@style/SectionHeader"
+            android:text="Mode" />
+
+        <RadioGroup
+            android:id="@+id/rgMode"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical">
+
+            <RadioButton
+                android:id="@+id/rbWatch"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Watch it work (show each step on screen)" />
+
+            <RadioButton
+                android:id="@+id/rbBackground"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Background (no on-screen step overlay)" />
+        </RadioGroup>
+
+        <TextView
+            style="@style/HelperText"
+            android:text="@string/mode_note" />
+
+        <TextView
+            style="@style/SectionHeader"
+            android:text="OpenRouter (brain)" />
+
+        <TextView
+            style="@style/FieldLabel"
+            android:text="OpenRouter API key (stored only on this phone)" />
+
+        <EditText
+            android:id="@+id/etKey"
+            style="@style/FieldInput"
+            android:hint="sk-or-..."
+            android:inputType="textPassword" />
+
+        <Button
+            android:id="@+id/btnGetKey"
+            style="?attr/materialButtonOutlinedStyle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="Get a free key at openrouter.ai" />
+
+        <TextView
+            style="@style/FieldLabel"
+            android:text="Model" />
+
+        <EditText
+            android:id="@+id/etModel"
+            style="@style/FieldInput"
+            android:hint="meta-llama/llama-3.3-70b-instruct:free"
+            android:inputType="text" />
+
+        <Button
+            android:id="@+id/btnFreeModels"
+            style="?attr/materialButtonOutlinedStyle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="Load free models" />
+
+        <TextView
+            style="@style/SectionHeader"
+            android:text="Wake phrase" />
+
+        <com.google.android.material.switchmaterial.SwitchMaterial
+            android:id="@+id/swWake"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Listen for the wake phrase (runs in background)" />
+
+        <TextView
+            style="@style/FieldLabel"
+            android:text="Wake phrase" />
+
+        <EditText
+            android:id="@+id/etWakePhrase"
+            style="@style/FieldInput"
+            android:hint="yo"
+            android:inputType="text"
+            android:maxLength="40" />
+
+        <TextView
+            style="@style/FieldLabel"
+            android:text="Sensitivity" />
+
+        <RadioGroup
+            android:id="@+id/rgSens"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal">
+
+            <RadioButton
+                android:id="@+id/rbSensLow"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Low" />
+
+            <RadioButton
+                android:id="@+id/rbSensMed"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Medium" />
+
+            <RadioButton
+                android:id="@+id/rbSensHigh"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="High" />
+        </RadioGroup>
+
+        <TextView
+            style="@style/HelperText"
+            android:text="Low = exact word only, fewest false triggers. Medium and High also accept close-sounding words for longer phrases. Short phrases like 'yo' always need the exact word." />
+
+        <TextView
+            style="@style/SectionHeader"
+            android:text="Floating bubble" />
+
+        <TextView
+            android:id="@+id/tvPicStatus"
+            style="@style/HelperText"
+            android:text="Picture: default app icon" />
+
+        <Button
+            android:id="@+id/btnPickPic"
+            style="?attr/materialButtonOutlinedStyle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:text="Choose bubble picture from gallery" />
+
+        <Button
+            android:id="@+id/btnResetPic"
+            style="?attr/materialButtonOutlinedStyle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:text="Reset bubble picture to default" />
+
+        <TextView
+            style="@style/SectionHeader"
+            android:text="Permissions and setup (Honor / MagicOS)" />
+
+        <TextView
+            android:id="@+id/tvPermMic"
+            style="@style/PermStatus"
+            android:text="Microphone: checking..." />
+
+        <Button
+            android:id="@+id/btnPermMic"
+            style="?attr/materialButtonOutlinedStyle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Allow microphone" />
+
+        <TextView
+            android:id="@+id/tvPermAccess"
+            style="@style/PermStatus"
+            android:text="Accessibility: checking..." />
+
+        <Button
+            android:id="@+id/btnPermAccess"
+            style="?attr/materialButtonOutlinedStyle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Open Accessibility settings" />
+
+        <TextView
+            android:id="@+id/tvPermOverlay"
+            style="@style/PermStatus"
+            android:text="Display over other apps: checking..." />
+
+        <Button
+            android:id="@+id/btnPermOverlay"
+            style="?attr/materialButtonOutlinedStyle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Allow display over other apps" />
+
+        <TextView
+            android:id="@+id/tvPermBattery"
+            style="@style/PermStatus"
+            android:text="Battery unrestricted: checking..." />
+
+        <Button
+            android:id="@+id/btnPermBattery"
+            style="?attr/materialButtonOutlinedStyle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Set battery to unrestricted" />
+
+        <TextView
+            android:id="@+id/tvPermNotif"
+            style="@style/PermStatus"
+            android:text="Notifications: checking..." />
+
+        <Button
+            android:id="@+id/btnPermNotif"
+            style="?attr/materialButtonOutlinedStyle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Allow notifications" />
+
+        <TextView
+            android:id="@+id/tvWakeStatus"
+            style="@style/PermStatus"
+            android:text="Background service: checking..." />
+
+        <TextView
+            style="@style/HelperText"
+            android:layout_marginTop="10dp"
+            android:text="@string/setup_steps" />
+
+        <TextView
+            style="@style/HelperText"
+            android:layout_marginTop="12dp"
+            android:text="@string/wake_note" />
+    </LinearLayout>
+</ScrollView>
