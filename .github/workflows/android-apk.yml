@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   apk:
-    name: Build debug APK
+    name: Test and build debug APK
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -31,9 +31,11 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Build debug APK
+      - name: Run unit tests and build debug APK
         run: |
-          gradle assembleDebug --no-daemon --max-workers=2 --stacktrace 2>&1 | tee "$RUNNER_TEMP/gradle.log"
+          if [ ! -f gradle/wrapper/gradle-wrapper.jar ]; then gradle wrapper --gradle-version 8.9 --distribution-type bin --no-daemon; fi
+          chmod +x ./gradlew
+          ./gradlew testDebugUnitTest assembleDebug --no-daemon --max-workers=2 --stacktrace 2>&1 | tee "$RUNNER_TEMP/gradle.log"
           test -f app/build/outputs/apk/debug/app-debug.apk
 
       - name: Name the APK
@@ -55,11 +57,12 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: apk-latest
-          name: Jess APK (latest)
+          name: Didi boi APK (latest)
           body: |
-            Debug APK for Jess, built automatically by GitHub Actions.
+            Debug APK for Didi boi (package com.eggbility.jess), built automatically by GitHub Actions.
 
-            Download `jess-debug.apk` on the phone and open it to install.
+            The file name stays `jess-debug.apk` so the download link does not change.
+            Download it on the phone and open it to install.
           files: jess-debug.apk
           overwrite_files: true
           make_latest: true
