@@ -6,8 +6,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
@@ -19,6 +21,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
 import android.speech.RecognitionListener
@@ -40,11 +43,15 @@ import androidx.core.graphics.drawable.toBitmap
 import java.io.File
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.max
 
 /**
  * One foreground service that:
- *  - listens for the wake phrase with the phone's speech recognizer (when enabled), and
+ *  - listens for the wake phrase with the phone's speech recognizer (when enabled and the app is not visible), and
  *  - shows the floating bubble while the app is in the background (when wake is enabled).
+ *
+ * The wake listener is fully stopped while the chat screen is visible, so only one microphone
+ * session runs at a time.
  */
 class JessService : Service() {
 
@@ -65,11 +72,17 @@ class JessService : Service() {
         var instance: JessService? = null
             private set
 
+        /** Non-null when the last foreground start failed. Shown in Settings. */
+        @Volatile
+        var startError: String? = null
+            private set
+
         fun start(ctx: Context) {
             try {
                 val i = Intent(ctx, JessService::class.java)
                 if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i) else ctx.startService(i)
             } catch (e: Exception) {
+                startError = "Could not start the background service."
             }
         }
 
@@ -86,17 +99,31 @@ class JessService : Service() {
             if (Prefs.wakeEnabled) start(ctx)
         }
 
+        /** Called from the chat screen onResume: stops the wake listener before the chat uses the mic. */
         fun onAppForeground() {
             appVisible = true
-            instance?.updateBubble()
+            val inst = instance
+            if (inst != null) {
+                inst.runOnMain { inst.sync() }
+                inst.updateBubble()
+            }
         }
 
+        /** Called from the chat screen onPause: the chat session has ended, wake may resume. */
         fun onAppBackground(ctx: Context) {
             appVisible = false
+            val inst = instance
             if (Prefs.wakeEnabled) {
-                start(ctx)
-                instance?.updateBubble()
+                if (inst != null) {
+                    inst.runOnMain { inst.sync() }
+                    start(ctx)
+                } else {
+                    start(ctx)
+                }
+            } else {
+                inst?.runOnMain { inst.sync() }
             }
+            inst?.updateBubble()
         }
     }
 
@@ -105,12 +132,24 @@ class JessService : Service() {
     private var wakeActive = false
     private var listeningNow = false
     private var lastTrigger = 0L
+    private var failStreak = 0
 
     private var bubbleView: View? = null
     private var bubbleParams: WindowManager.LayoutParams? = null
+    private var screenOnReceiver: BroadcastReceiver? = null
 
     private val restartRunnable = Runnable {
-        if (wakeActive) startRecognition()
+        if (wakeActive && !appVisible) startRecognition()
+    }
+
+    private val resumeFallbackRunnable = Runnable {
+        if (!appVisible && Prefs.wakeEnabled && micGranted() && !wakeActive) {
+            wakeActive = true
+            failStreak = 0
+            mainHandler.removeCallbacks(restartRunnable)
+            ensureRecognizer()
+            startRecognition()
+        }
     }
 
     private val recognitionListener = object : RecognitionListener {
@@ -122,23 +161,32 @@ class JessService : Service() {
 
         override fun onError(error: Int) {
             listeningNow = false
-            if (!wakeActive) return
-            val delayMs = when (error) {
-                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> return
-                SpeechRecognizer.ERROR_RECOGNIZER_BUSY, SpeechRecognizer.ERROR_CLIENT -> 1200L
-                else -> 350L
+            if (!wakeActive || appVisible) return
+            if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+                stopWake()
+                updateNotification()
+                return
             }
-            scheduleRestart(delayMs)
+            failStreak++
+            val base = when (error) {
+                SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 600L
+                SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT, SpeechRecognizer.ERROR_SERVER -> 5000L
+                SpeechRecognizer.ERROR_RECOGNIZER_BUSY, SpeechRecognizer.ERROR_CLIENT -> 1500L
+                else -> 1000L
+            }
+            scheduleRestart(base)
         }
 
         override fun onResults(results: Bundle?) {
             listeningNow = false
+            if (!wakeActive || appVisible) return
+            failStreak = 0
             handleResults(results)
-            if (wakeActive) scheduleRestart(300)
+            if (wakeActive && !appVisible) scheduleRestart(300)
         }
 
         override fun onPartialResults(partialResults: Bundle?) {
-            if (wakeActive) handleResults(partialResults)
+            if (wakeActive && !appVisible) handleResults(partialResults)
         }
 
         override fun onEvent(eventType: Int, params: Bundle?) {}
@@ -149,11 +197,12 @@ class JessService : Service() {
         instance = this
         running = true
         createChannels()
+        registerScreenOnReceiver()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startInForeground()
-        sync()
+        runOnMain { sync() }
         return START_STICKY
     }
 
@@ -164,21 +213,63 @@ class JessService : Service() {
         running = false
         instance = null
         mainHandler.removeCallbacksAndMessages(null)
+        unregisterScreenOnReceiver()
         try {
-            recognizer?.destroy()
+            recognizer?.cancel()
         } catch (e: Exception) {
         }
-        recognizer = null
+        destroyRecognizer()
         removeBubble()
         super.onDestroy()
+    }
+
+    private fun runOnMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) block() else mainHandler.post(block)
     }
 
     private fun micGranted(): Boolean =
         ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
+    private fun isScreenOn(): Boolean = try {
+        (getSystemService(POWER_SERVICE) as PowerManager).isInteractive
+    } catch (e: Exception) {
+        true
+    }
+
+    private fun registerScreenOnReceiver() {
+        try {
+            val receiver = object : BroadcastReceiver() {
+                override fun onReceive(context: Context?, intent: Intent?) {
+                    if (intent?.action != Intent.ACTION_SCREEN_ON) return
+                    if (wakeActive && !appVisible) {
+                        failStreak = 0
+                        mainHandler.removeCallbacks(restartRunnable)
+                        mainHandler.postDelayed(restartRunnable, 250)
+                    }
+                }
+            }
+            screenOnReceiver = receiver
+            ContextCompat.registerReceiver(
+                this, receiver, IntentFilter(Intent.ACTION_SCREEN_ON),
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+        } catch (e: Exception) {
+            screenOnReceiver = null
+        }
+    }
+
+    private fun unregisterScreenOnReceiver() {
+        val r = screenOnReceiver ?: return
+        screenOnReceiver = null
+        try {
+            unregisterReceiver(r)
+        } catch (e: Exception) {
+        }
+    }
+
     private fun createChannels() {
         val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-        val service = NotificationChannel(CH_SERVICE, "Jess background service", NotificationManager.IMPORTANCE_LOW)
+        val service = NotificationChannel(CH_SERVICE, "Didi boi background service", NotificationManager.IMPORTANCE_LOW)
         service.description = "Keeps the assistant ready."
         nm.createNotificationChannel(service)
         val wake = NotificationChannel(CH_WAKE, "Wake phrase", NotificationManager.IMPORTANCE_HIGH)
@@ -193,7 +284,8 @@ class JessService : Service() {
             Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val text = if (Prefs.wakeEnabled && micGranted()) "Listening for \"${Prefs.wakePhrase}\". Tap to open." else "Tap to open."
+        val listening = Prefs.wakeEnabled && micGranted() && wakeActive && !appVisible
+        val text = if (listening) "Listening for \"${Prefs.wakePhrase}\". Tap to open." else "Tap to open."
         return NotificationCompat.Builder(this, CH_SERVICE)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle("$name is ready")
@@ -212,22 +304,30 @@ class JessService : Service() {
         val wanted = if (micGranted()) specialUse or micType else specialUse
         try {
             ServiceCompat.startForeground(this, NOTIF_ID, notif, wanted)
+            startError = null
         } catch (e: Exception) {
             try {
                 ServiceCompat.startForeground(this, NOTIF_ID, notif, specialUse)
+                startError = null
             } catch (e2: Exception) {
                 try {
                     startForeground(NOTIF_ID, notif)
+                    startError = null
                 } catch (e3: Exception) {
+                    startError = "Android blocked the background service. Open the app and try again."
                 }
             }
         }
     }
 
     private fun sync() {
-        val wantWake = Prefs.wakeEnabled && micGranted()
+        val wantWake = Prefs.wakeEnabled && micGranted() && !appVisible
+        if (!wantWake) {
+            mainHandler.removeCallbacks(restartRunnable)
+            mainHandler.removeCallbacks(resumeFallbackRunnable)
+            if (wakeActive) stopWake()
+        }
         if (wantWake && !wakeActive) startWake()
-        if (!wantWake && wakeActive) stopWake()
         updateNotification()
         updateBubble()
     }
@@ -243,23 +343,41 @@ class JessService : Service() {
     // ---------------- Wake phrase ----------------
 
     private fun startWake() {
+        if (wakeActive || appVisible) return
         wakeActive = true
-        mainHandler.post {
-            ensureRecognizer()
-            startRecognition()
+        failStreak = 0
+        mainHandler.removeCallbacks(resumeFallbackRunnable)
+        runOnMain {
+            if (wakeActive && !appVisible) {
+                ensureRecognizer()
+                startRecognition()
+            }
+            updateNotification()
         }
     }
 
     private fun stopWake() {
         wakeActive = false
         listeningNow = false
+        failStreak = 0
         mainHandler.removeCallbacks(restartRunnable)
-        mainHandler.post {
+        mainHandler.removeCallbacks(resumeFallbackRunnable)
+        runOnMain {
             try {
                 recognizer?.cancel()
             } catch (e: Exception) {
             }
+            destroyRecognizer()
+            updateNotification()
         }
+    }
+
+    private fun destroyRecognizer() {
+        try {
+            recognizer?.destroy()
+        } catch (e: Exception) {
+        }
+        recognizer = null
     }
 
     private fun ensureRecognizer() {
@@ -275,8 +393,13 @@ class JessService : Service() {
     }
 
     private fun startRecognition() {
-        if (!wakeActive) return
+        if (!wakeActive || appVisible) return
+        if (!micGranted()) {
+            stopWake()
+            return
+        }
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            failStreak++
             scheduleRestart(5000)
             return
         }
@@ -303,11 +426,18 @@ class JessService : Service() {
     }
 
     private fun scheduleRestart(delayMs: Long) {
-        if (!wakeActive) return
+        if (!wakeActive || appVisible) return
         mainHandler.removeCallbacks(restartRunnable)
         var wait = delayMs
+        if (failStreak > 0) {
+            val shift = failStreak.coerceAtMost(6)
+            val backoff = (500L shl shift).coerceAtMost(30000L)
+            wait = max(wait, backoff)
+        }
+        // When the screen is off, back off instead of retrying fast.
+        if (!isScreenOn()) wait = max(wait, 15000L)
         val since = SystemClock.elapsedRealtime() - lastTrigger
-        if (since < 2800) wait = maxOf(wait, 2800 - since)
+        if (since < 2800) wait = max(wait, 2800 - since)
         mainHandler.postDelayed(restartRunnable, wait)
     }
 
@@ -329,38 +459,50 @@ class JessService : Service() {
         lastTrigger = now
         listeningNow = false
         mainHandler.removeCallbacks(restartRunnable)
+        // Fully stop the wake listener before the chat screen takes the mic.
+        wakeActive = false
         try {
             recognizer?.cancel()
         } catch (e: Exception) {
         }
-        scheduleRestart(300)
+        destroyRecognizer()
+        // If the app cannot come to the front, resume listening later.
+        mainHandler.removeCallbacks(resumeFallbackRunnable)
+        mainHandler.postDelayed(resumeFallbackRunnable, 8000)
+        updateNotification()
 
         val open = Intent(this, MainActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             putExtra("start_listening", true)
         }
-        // 1) Try to bring the assistant to the front directly.
         try {
             startActivity(open)
         } catch (e: Exception) {
         }
-        // 2) Also post a full-screen intent notification as a fallback.
         try {
             val pi = PendingIntent.getActivity(
                 this, 1, open,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
-            val notif = NotificationCompat.Builder(this, CH_WAKE)
+            val builder = NotificationCompat.Builder(this, CH_WAKE)
                 .setSmallIcon(R.drawable.ic_notification)
                 .setContentTitle("${Prefs.assistantName} is listening")
                 .setContentText("Tap to talk to ${Prefs.assistantName}.")
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setCategory(NotificationCompat.CATEGORY_CALL)
-                .setFullScreenIntent(pi, true)
                 .setAutoCancel(true)
                 .setContentIntent(pi)
-                .build()
-            NotificationManagerCompat.from(this).notify(WAKE_NOTIF_ID, notif)
+            val fullAllowed = if (Build.VERSION.SDK_INT >= 34) {
+                try {
+                    (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).canUseFullScreenIntent()
+                } catch (e: Exception) {
+                    false
+                }
+            } else {
+                true
+            }
+            if (fullAllowed) builder.setFullScreenIntent(pi, true)
+            NotificationManagerCompat.from(this).notify(WAKE_NOTIF_ID, builder.build())
         } catch (e: Exception) {
         }
     }
